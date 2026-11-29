@@ -1446,12 +1446,29 @@ const orderStatusBadge = (o) =>
   o.status === 'cancelled' ? '<span class="badge gray">Cancelada</span>' : `${pick(PAYMENT_STATUS, o.payment_status)} ${o.shipping_pickup ? '<span class="badge info">Retira en local</span>' : pick(SHIPPING_STATUS, o.shipping_status)}`;
 const STOCK_LABEL = { applied: ['Stock descontado', 'ok'], reverted: ['Stock repuesto', 'info'], not_applied: ['Anterior a la conexión: stock sin mover', 'gray'] };
 
-app.web = { q: '', payment: '', shipping: '' };
+app.web = { q: '', payment: '', shipping: '', month: '', from: '', to: '', limit: 100 };
+
+const monthLabel = (m) => {
+  const s = new Date(`${m}-15T12:00:00`).toLocaleDateString('es-AR', { month: 'long', year: 'numeric' });
+  return s.charAt(0).toUpperCase() + s.slice(1);
+};
+
+const webOrderRow = (o) => `<tr data-wo="${o.id}" style="cursor:pointer;${o.seen_at ? '' : 'font-weight:600'}">
+  <td>#${esc(o.number || o.tn_order_id)} ${o.seen_at ? '' : '<span class="badge warn">Nueva</span>'}</td>
+  <td>${fmtDateTime(o.ordered_at)}</td>
+  <td>${esc(o.customer_name)}<br><small class="muted">${esc(o.shipping_city || (o.shipping_pickup ? 'Retiro' : ''))}${o.shipping_province ? `, ${esc(o.shipping_province)}` : ''}</small></td>
+  <td><small>${o.items.map((i) => `${i.quantity}x ${esc(i.name)}`).join('<br>')}</small></td>
+  <td class="num">${fmtMoney(o.total)}</td>
+  <td>${orderStatusBadge(o)}</td></tr>`;
 
 VIEWS.ventasweb = async () => {
   const f = app.web;
   if (app.query.get('shipping')) f.shipping = app.query.get('shipping');
-  const qs = new URLSearchParams({ q: f.q, payment: f.payment, shipping: f.shipping });
+  const qs = new URLSearchParams({ q: f.q, payment: f.payment, shipping: f.shipping, month: f.month === 'custom' ? '' : f.month, limit: f.limit });
+  if (f.month === 'custom') {
+    if (f.from) qs.set('from', f.from);
+    if (f.to) qs.set('to', f.to);
+  }
   const d = await adminApi(`/api/admin/web-orders?${qs}`);
   updateWebBadge(d.stats);
   if (!d.connected && !d.orders.length) {
@@ -1459,17 +1476,27 @@ VIEWS.ventasweb = async () => {
       <div class="card"><p>Conectá Tienda Nube para ver acá las ventas de tu tienda online. <a href="#config?tab=tn">Ir a la configuración</a></p></div>`;
     return;
   }
-  const totalPaid = d.orders.filter((o) => o.payment_status === 'paid' && o.status !== 'cancelled').reduce((a, o) => a + (o.total || 0), 0);
+  const periodName = f.month === 'custom' ? 'del período' : f.month ? `de ${monthLabel(f.month).toLowerCase()}` : 'en total';
+  const h = d.history;
   $('#main').innerHTML = `
     <div class="page-head"><h1>Ventas web</h1>
-      <div class="row"><small class="muted">${d.lastSync ? `Actualizado ${fmtDateTime(d.lastSync)}` : ''}</small><button class="secondary" id="sync">Actualizar ahora</button></div></div>
-    <div class="grid cols-3">
+      <div class="row"><small class="muted">${d.lastSync ? `Actualizado ${fmtDateTime(d.lastSync)}` : ''}</small>
+        <button class="secondary" id="history">Importar historial completo</button><button class="secondary" id="sync">Actualizar ahora</button></div></div>
+    <div id="history-status">${historyStatusHtml(h)}</div>
+    <div class="grid cols-4">
+      <div class="card stat"><div class="label">Ventas ${periodName}</div><div class="value">${d.total}</div><small class="muted">${d.paidCount} pagadas</small></div>
+      <div class="card stat"><div class="label">Cobrado ${periodName}</div><div class="value">${fmtMoney(d.paidTotal)}</div><small class="muted">ticket promedio ${fmtMoney(d.avgTicket)}</small></div>
       <div class="card stat"><div class="label">Para preparar / enviar</div><div class="value">${d.stats.to_ship || 0}</div></div>
       <div class="card stat"><div class="label">Pago pendiente</div><div class="value">${d.stats.unpaid || 0}</div></div>
-      <div class="card stat"><div class="label">Cobrado (en este listado)</div><div class="value">${fmtMoney(totalPaid)}</div></div>
     </div>
     <div class="card row">
       <input id="q" class="grow" placeholder="Buscar por cliente, email, teléfono, DNI o N° de orden" value="${esc(f.q)}" style="min-width:200px" />
+      <select id="month" style="width:auto">
+        <option value="">Todos los meses</option>
+        ${d.months.map((m) => `<option value="${m.month}" ${f.month === m.month ? 'selected' : ''}>${monthLabel(m.month)} (${m.count})</option>`).join('')}
+        <option value="custom" ${f.month === 'custom' ? 'selected' : ''}>Elegir fechas…</option>
+      </select>
+      ${f.month === 'custom' ? `<input type="date" id="from" value="${f.from}" style="width:auto" /> a <input type="date" id="to" value="${f.to}" style="width:auto" />` : ''}
       <select id="payment" style="width:auto"><option value="">Todos los pagos</option>
         ${Object.entries(PAYMENT_STATUS).map(([k, [l]]) => `<option value="${k}" ${f.payment === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
       <select id="shipping" style="width:auto"><option value="">Todos los envíos</option>
@@ -1479,37 +1506,46 @@ VIEWS.ventasweb = async () => {
     <div class="card">${
       d.orders.length
         ? `<div class="table-wrap"><table><tr><th>Orden</th><th>Fecha</th><th>Cliente</th><th>Productos</th><th class="num">Total</th><th>Estado</th></tr>
-          ${d.orders
-            .map(
-              (o) => `<tr data-wo="${o.id}" style="cursor:pointer;${o.seen_at ? '' : 'font-weight:600'}">
-              <td>#${esc(o.number || o.tn_order_id)} ${o.seen_at ? '' : '<span class="badge warn">Nueva</span>'}</td>
-              <td>${fmtDateTime(o.ordered_at)}</td>
-              <td>${esc(o.customer_name)}<br><small class="muted">${esc(o.shipping_city || (o.shipping_pickup ? 'Retiro' : ''))}${o.shipping_province ? `, ${esc(o.shipping_province)}` : ''}</small></td>
-              <td><small>${o.items.map((i) => `${i.quantity}x ${esc(i.name)}`).join('<br>')}</small></td>
-              <td class="num">${fmtMoney(o.total)}</td>
-              <td>${orderStatusBadge(o)}</td></tr>`
-            )
-            .join('')}</table></div>`
+          ${d.orders.map(webOrderRow).join('')}</table></div>
+          <div class="row between" style="margin-top:0.8rem"><small class="muted">Mostrando ${d.orders.length} de ${d.total}</small>
+          ${d.orders.length < d.total ? '<button class="secondary small" id="more">Ver más</button>' : ''}</div>`
         : '<p class="muted">No hay ventas web con estos filtros.</p>'
     }</div>`;
   const reload = () => VIEWS.ventasweb();
+  const resetPage = () => (f.limit = 100);
   $('#sync').onclick = async () => {
     $('#sync').disabled = true;
     const r = await act(() => adminApi('/api/admin/web-orders/sync', { method: 'POST', body: {} }));
     if (r) toast(r.skipped ? 'Ya se está actualizando' : `Listo: ${r.synced} orden(es) revisadas`);
     reload();
   };
-  $('#payment').onchange = (e) => ((f.payment = e.target.value), reload());
+  $('#history').onclick = async () => {
+    if (!confirm('Se van a traer todas las ventas y clientes de tu Tienda Nube desde el inicio. Las ventas viejas no modifican el stock. Puede tardar unos minutos. ¿Continuar?')) return;
+    const r = await act(() => adminApi('/api/admin/web-orders/history', { method: 'POST', body: {} }));
+    if (r) pollHistory();
+  };
+  if (h.running) pollHistory();
+  $('#month').onchange = (e) => {
+    f.month = e.target.value;
+    resetPage();
+    reload();
+  };
+  if ($('#from')) $('#from').onchange = (e) => ((f.from = e.target.value), resetPage(), reload());
+  if ($('#to')) $('#to').onchange = (e) => ((f.to = e.target.value), resetPage(), reload());
+  $('#payment').onchange = (e) => ((f.payment = e.target.value), resetPage(), reload());
   $('#shipping').onchange = (e) => {
     f.shipping = e.target.value;
+    resetPage();
     if (app.query.get('shipping')) location.hash = 'ventasweb';
     else reload();
   };
+  if ($('#more')) $('#more').onclick = () => ((f.limit = Math.min(500, f.limit + 100)), reload());
   let t;
   $('#q').oninput = (e) => {
     clearTimeout(t);
     t = setTimeout(() => {
       f.q = e.target.value;
+      resetPage();
       reload().then(() => {
         const q = $('#q');
         q.focus();
@@ -1519,6 +1555,30 @@ VIEWS.ventasweb = async () => {
   };
   $$('[data-wo]').forEach((tr) => (tr.onclick = () => openWebOrder(Number(tr.dataset.wo))));
 };
+
+function historyStatusHtml(h) {
+  if (!h || (!h.running && !h.finishedAt)) return '';
+  if (h.running) return `<div class="alert info">Importando el historial de Tienda Nube… ${h.orders} ventas${h.customers ? ` y ${h.customers} clientes` : ''} hasta ahora.</div>`;
+  if (h.error) return `<div class="alert danger">No se pudo importar el historial: ${esc(h.error)}</div>`;
+  return `<div class="alert ok">Historial importado: ${h.orders} ventas y ${h.customers} clientes.
+    ${h.customersError ? `<br><small>Los clientes que nunca compraron no se pudieron traer: ${esc(h.customersError)}</small>` : ''}</div>`;
+}
+
+let historyPoll = null;
+function pollHistory() {
+  clearInterval(historyPoll);
+  historyPoll = setInterval(async () => {
+    if (app.view !== 'ventasweb') return clearInterval(historyPoll);
+    const h = await adminApi('/api/admin/web-orders/history').catch(() => null);
+    if (!h) return;
+    const box = $('#history-status');
+    if (box) box.innerHTML = historyStatusHtml(h);
+    if (!h.running) {
+      clearInterval(historyPoll);
+      VIEWS.ventasweb();
+    }
+  }, 2000);
+}
 
 async function openWebOrder(id) {
   const o = await act(() => adminApi(`/api/admin/web-orders/${id}`));
@@ -2383,6 +2443,7 @@ function clientModal(c = null, onSaved = () => {}) {
     <label>Nombre y apellido *<input name="name" required value="${esc(c ? c.name : '')}" /></label>
     <div class="grid cols-2"><label>Teléfono (WhatsApp)<input name="phone" type="tel" value="${esc(c && c.phone ? c.phone : '')}" placeholder="11 2345 6789" /></label>
     <label>Email<input name="email" type="email" value="${esc(c && c.email ? c.email : '')}" /></label></div>
+    <label>DNI<input name="dni" value="${esc(c && c.dni ? c.dni : '')}" placeholder="opcional" /></label>
     <label>Notas (tipo de piel, preferencias, alergias…)<textarea name="notes" rows="3">${esc(c && c.notes ? c.notes : '')}</textarea></label>
     <div class="actions"><button type="button" class="secondary" data-close>Cancelar</button><button>${c ? 'Guardar' : 'Crear clienta'}</button></div></form>`);
   $('#f', m).onsubmit = async (e) => {
@@ -2395,32 +2456,42 @@ function clientModal(c = null, onSaved = () => {}) {
   };
 }
 
+app.cli = { q: '', sort: 'recent' };
+
 VIEWS.clientes = async () => {
+  const f = app.cli;
   $('#main').innerHTML = `<div class="page-head"><h1>Clientas</h1><button id="new-client">+ Nueva clienta</button></div>
-    <div class="card"><input id="q" placeholder="Buscar por nombre, teléfono o email" style="margin-bottom:0.8rem" /><div id="list"></div></div>`;
-  const load = async (q = '') => {
-    const list = await adminApi(`/api/admin/clients?q=${encodeURIComponent(q)}`);
+    <div class="card row">
+      <input id="q" class="grow" placeholder="Buscar por nombre, teléfono, email o DNI" value="${esc(f.q)}" style="min-width:200px" />
+      <select id="sort" style="width:auto">
+        ${[['recent', 'Última actividad'], ['spent', 'Más compras ($)'], ['visits', 'Más turnos'], ['name', 'Nombre (A-Z)']]
+          .map(([k, l]) => `<option value="${k}" ${f.sort === k ? 'selected' : ''}>Ordenar: ${l}</option>`)
+          .join('')}
+      </select>
+    </div>
+    <div class="card"><div id="list"></div></div>`;
+  const load = async () => {
+    const list = await adminApi(`/api/admin/clients?q=${encodeURIComponent(f.q)}&sort=${f.sort}`);
     $('#list').innerHTML = list.length
-      ? `<div class="table-wrap"><table><tr><th>Nombre</th><th>Teléfono</th><th>Email</th><th class="num">Visitas</th><th>Última</th><th></th></tr>
+      ? `<div class="table-wrap"><table><tr><th>Nombre</th><th>Contacto</th><th class="num">Turnos</th><th class="num">Compras</th><th class="num">Total gastado</th><th>Última actividad</th><th></th></tr>
         ${list
           .map(
-            (c) => `<tr><td>${esc(c.name)}${c.notes ? `<br><small class="muted">${esc(c.notes.slice(0, 60))}${c.notes.length > 60 ? '…' : ''}</small>` : ''}</td>
-            <td>${c.phone ? `<a target="_blank" href="${esc(waLink(c.phone))}">${esc(c.phone)}</a>` : ''}</td>
-            <td>${esc(c.email || '')}</td><td class="num">${c.visits}</td><td>${c.last_visit ? fmtDate(c.last_visit, { day: '2-digit', month: '2-digit', year: '2-digit' }) : ''}</td>
+            (c) => `<tr><td><button class="link" data-hist="${c.id}" style="font-weight:600;text-decoration:none;color:var(--text)">${esc(c.name)}</button>
+              ${c.dni ? `<br><small class="muted">DNI ${esc(c.dni)}</small>` : ''}${c.notes ? `<br><small class="muted">${esc(c.notes.slice(0, 60))}${c.notes.length > 60 ? '…' : ''}</small>` : ''}</td>
+            <td>${c.phone ? `<a target="_blank" href="${esc(waLink(c.phone))}">${esc(c.phone)}</a>` : ''}${c.email ? `<br><small class="muted">${esc(c.email)}</small>` : ''}</td>
+            <td class="num">${c.visits}</td>
+            <td class="num">${c.local_purchases + c.web_purchases}${c.web_purchases ? `<br><small class="muted">${c.web_purchases} web</small>` : ''}</td>
+            <td class="num">${c.spent ? fmtMoney(c.spent) : '-'}</td>
+            <td>${c.last_activity ? fmtDate(c.last_activity, { day: '2-digit', month: '2-digit', year: '2-digit' }) : '-'}</td>
             <td style="white-space:nowrap"><button class="small" data-appt-new="${c.id}">Dar turno</button>
-              <button class="secondary small" data-edit="${c.id}">Editar</button>
-              <button class="secondary small" data-turnos="${esc(c.phone || c.name)}">Turnos</button></td></tr>`
+              <button class="secondary small" data-hist="${c.id}">Historial</button>
+              <button class="secondary small" data-edit="${c.id}">Editar</button></td></tr>`
           )
-          .join('')}</table></div>`
-      : `<p class="muted">${q ? 'Sin resultados.' : 'Todavía no hay clientas. Se agregan solas al reservar o comprar online, o cargalas con "+ Nueva clienta".'}</p>`;
-    $$('[data-turnos]').forEach(
-      (b) =>
-        (b.onclick = () => {
-          Object.assign(app.agenda, { q: b.dataset.turnos, from: addDays(today(), -180), days: 30, status: '' });
-          location.hash = 'agenda';
-        })
-    );
-    $$('[data-edit]').forEach((b) => (b.onclick = () => clientModal(list.find((x) => x.id === Number(b.dataset.edit)), () => load($('#q').value))));
+          .join('')}</table></div>
+        <small class="muted">${list.length >= 500 ? 'Se muestran las primeras 500. Usá el buscador para encontrar a una clienta.' : `${list.length} clienta(s)`}</small>`
+      : `<p class="muted">${f.q ? 'Sin resultados.' : 'Todavía no hay clientas. Se agregan solas al reservar o comprar online, o cargalas con "+ Nueva clienta".'}</p>`;
+    $$('[data-hist]').forEach((b) => (b.onclick = () => clientHistoryModal(Number(b.dataset.hist))));
+    $$('[data-edit]').forEach((b) => (b.onclick = () => clientModal(list.find((x) => x.id === Number(b.dataset.edit)), load)));
     $$('[data-appt-new]').forEach(
       (b) =>
         (b.onclick = async () => {
@@ -2431,16 +2502,86 @@ VIEWS.clientes = async () => {
   };
   $('#new-client').onclick = () =>
     clientModal(null, (c) => {
+      f.q = c.name;
       $('#q').value = c.name;
-      load(c.name);
+      load();
     });
+  $('#sort').onchange = (e) => ((f.sort = e.target.value), load());
   let t;
   $('#q').oninput = (e) => {
     clearTimeout(t);
-    t = setTimeout(() => load(e.target.value), 300);
+    t = setTimeout(() => ((f.q = e.target.value), load()), 300);
   };
   await load();
 };
+
+// Historial completo de una clienta: turnos, compras en el local y en la tienda online.
+async function clientHistoryModal(id) {
+  const h = await act(() => adminApi(`/api/admin/clients/${id}/history`));
+  if (!h) return;
+  const c = h.client;
+  const t = h.totals;
+  const SALE_BADGE = { paid: '<span class="badge ok">Cobrada</span>', pending: '<span class="badge warn">Pendiente</span>', cancelled: '<span class="badge gray">Anulada</span>' };
+  const m = modal(
+    `<div class="row between"><h2 style="margin:0">${esc(c.name)}</h2><button class="secondary small" id="edit-c">Editar datos</button></div>
+    <p class="muted">${[c.phone, c.email, c.dni ? `DNI ${c.dni}` : ''].filter(Boolean).map(esc).join(' · ')}${c.phone ? ` · <a target="_blank" href="${esc(waLink(c.phone))}">WhatsApp</a>` : ''}</p>
+    ${c.notes ? `<div class="alert info">${esc(c.notes)}</div>` : ''}
+    <div class="grid cols-4">
+      <div class="card stat"><div class="label">Total gastado</div><div class="value">${fmtMoney(t.spent)}</div></div>
+      <div class="card stat"><div class="label">Turnos atendidos</div><div class="value">${t.visits}</div></div>
+      <div class="card stat"><div class="label">Compras en el local</div><div class="value">${fmtMoney(t.local)}</div></div>
+      <div class="card stat"><div class="label">Compras web</div><div class="value">${fmtMoney(t.web)}</div></div>
+    </div>
+    <h3>Turnos (${h.appointments.length})</h3>
+    ${
+      h.appointments.length
+        ? `<div class="table-wrap"><table><tr><th>Fecha</th><th>Servicio</th><th>Estado</th><th class="num">Precio</th><th class="num">Pagado</th></tr>
+        ${h.appointments
+          .map(
+            (a) => `<tr data-appt="${a.id}" style="cursor:pointer"><td>${fmtDate(a.date, { day: '2-digit', month: '2-digit', year: '2-digit' })} ${a.start_time}</td>
+            <td>${esc(a.service_name)}</td><td>${statusBadge(a.status)}</td><td class="num">${fmtMoney(a.price)}</td><td class="num">${fmtMoney((a.deposit_paid || 0) + (a.balance_paid || 0))}</td></tr>`
+          )
+          .join('')}</table></div>`
+        : '<p class="muted">Sin turnos.</p>'
+    }
+    <h3>Compras en el local (${h.sales.length})</h3>
+    ${
+      h.sales.length
+        ? `<div class="table-wrap"><table><tr><th>Fecha</th><th>Detalle</th><th>Medio</th><th class="num">Total</th><th>Estado</th><th></th></tr>
+        ${h.sales
+          .map(
+            (s) => `<tr><td>${fmtDateTime(s.paid_at || s.created_at)}</td><td><small>${esc(s.detail || '')}</small></td>
+            <td>${esc(METHOD_LABELS[s.payment_method] || s.payment_method)}</td><td class="num">${fmtMoney(s.total)}</td><td>${SALE_BADGE[s.status] || ''}</td>
+            <td>${s.status === 'paid' ? `<button class="secondary small" data-ticket="${s.id}">Ticket</button>` : ''}</td></tr>`
+          )
+          .join('')}</table></div>`
+        : '<p class="muted">Sin compras en el local.</p>'
+    }
+    <h3>Compras en la tienda online (${h.webOrders.length})</h3>
+    ${
+      h.webOrders.length
+        ? `<div class="table-wrap"><table><tr><th>Orden</th><th>Fecha</th><th>Detalle</th><th class="num">Total</th><th>Estado</th></tr>
+        ${h.webOrders
+          .map(
+            (w) => `<tr data-wo="${w.id}" style="cursor:pointer"><td>#${esc(w.number || '')}</td><td>${fmtDateTime(w.ordered_at)}</td><td><small>${esc(w.detail)}</small></td>
+            <td class="num">${fmtMoney(w.total)}</td><td>${orderStatusBadge(w)}</td></tr>`
+          )
+          .join('')}</table></div>`
+        : '<p class="muted">Sin compras online.</p>'
+    }
+    <div class="actions"><button class="secondary" data-close>Cerrar</button></div>`,
+    { wide: true }
+  );
+  $('#edit-c', m).onclick = () =>
+    clientModal(c, () => {
+      m.remove();
+      if (app.view === 'clientes') VIEWS.clientes();
+      clientHistoryModal(id);
+    });
+  $$('[data-ticket]', m).forEach((b) => (b.onclick = () => printTicket(Number(b.dataset.ticket))));
+  $$('[data-wo]', m).forEach((tr) => (tr.onclick = () => openWebOrder(Number(tr.dataset.wo))));
+  bindApptClicks(m);
+}
 
 // ---------- Configuración ----------
 

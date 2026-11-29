@@ -4,7 +4,7 @@ const tn = require('./tiendanube');
 const mp = require('./mercadopago');
 const agenda = require('./agenda');
 const { log } = require('./log');
-const { HttpError, notFound, round2, sqlNow } = require('../util');
+const { HttpError, notFound, round2, sqlNow, utcRange, localDateOf } = require('../util');
 
 const text = (v) => (v && typeof v === 'object' ? v.es ?? Object.values(v)[0] ?? '' : v ?? '');
 const num = (v) => (v === null || v === undefined || v === '' ? null : round2(Number(v)));
@@ -79,6 +79,8 @@ function save(order) {
   let clientId = null;
   try {
     clientId = agenda.upsertClient({ name, phone, email });
+    const dni = order.contact_identification || c.identification;
+    if (dni) db.run('UPDATE clients SET dni = COALESCE(dni, ?) WHERE id = ?', String(dni), clientId);
   } catch {
     // un cliente con datos raros no impide registrar la venta
   }
@@ -198,13 +200,90 @@ async function sync({ days = 30 } = {}) {
   }
 }
 
+/**
+ * Importa el historial completo de Tienda Nube: todas las órdenes (sin tocar el stock de las
+ * anteriores a la conexión) y todos los clientes. Corre en segundo plano; el panel consulta el avance.
+ */
+const history = { running: false, orders: 0, customers: 0, customersError: null, error: null, startedAt: null, finishedAt: null };
+
+function historyStatus() {
+  return { ...history };
+}
+
+async function fetchPages(resource, onBatch) {
+  for (let page = 1; page < 1000; page++) {
+    let batch;
+    try {
+      batch = await tn.api(`/${resource}${resource.includes('?') ? '&' : '?'}per_page=200&page=${page}`);
+    } catch (err) {
+      if (err.status === 404) break; // después de la última página
+      throw err;
+    }
+    if (!Array.isArray(batch) || !batch.length) break;
+    onBatch(batch);
+    if (batch.length < 200) break;
+    await new Promise((r) => setTimeout(r, process.env.NODE_ENV === 'test' ? 0 : 300));
+  }
+}
+
+function saveCustomer(c) {
+  const name = String(c.name || '').trim() || [c.first_name, c.last_name].filter(Boolean).join(' ') || c.email || 'Sin nombre';
+  const phone = c.phone || (c.default_address && c.default_address.phone) || null;
+  let clientId = null;
+  try {
+    clientId = agenda.upsertClient({ name, phone, email: c.email });
+  } catch {
+    return;
+  }
+  db.run(
+    'UPDATE clients SET tn_customer_id = COALESCE(tn_customer_id, ?), dni = COALESCE(dni, ?) WHERE id = ?',
+    String(c.id),
+    c.identification || null,
+    clientId
+  );
+}
+
+function startHistoryImport() {
+  if (!tn.isConfigured()) throw new HttpError(503, 'Tienda Nube no está conectada');
+  if (history.running) return historyStatus();
+  Object.assign(history, { running: true, orders: 0, customers: 0, customersError: null, error: null, startedAt: sqlNow(), finishedAt: null });
+  if (!settings.get('tn_orders_since')) settings.set({ tn_orders_since: sqlNow() });
+  (async () => {
+    try {
+      await fetchPages('orders', (batch) => {
+        for (const order of batch) {
+          processOrder(order, { source: 'sync' });
+          history.orders++;
+        }
+      });
+      try {
+        await fetchPages('customers', (batch) => {
+          db.tx(() => batch.forEach(saveCustomer));
+          history.customers += batch.length;
+        });
+      } catch (err) {
+        // Los clientes necesitan el permiso "Customers": si falta, igual quedan los de las ventas.
+        history.customersError = err.message;
+      }
+      log('tiendanube', 'info', `Historial importado: ${history.orders} ventas y ${history.customers} clientes`);
+    } catch (err) {
+      history.error = err.message;
+      log('tiendanube', 'error', `Error importando el historial: ${err.message}`);
+    } finally {
+      history.running = false;
+      history.finishedAt = sqlNow();
+    }
+  })();
+  return historyStatus();
+}
+
 function parse(row) {
   if (!row) return row;
   const { raw, ...rest } = row;
   return { ...rest, items: JSON.parse(row.items || '[]') };
 }
 
-function list({ q, payment, shipping, status, from, to, limit = 300 }) {
+function filters({ q, payment, shipping, status, from, to }) {
   const where = [];
   const params = [];
   if (q) {
@@ -224,17 +303,52 @@ function list({ q, payment, shipping, status, from, to, limit = 300 }) {
     where.push('status = ?');
     params.push(status);
   }
-  if (from) {
-    where.push('ordered_at >= ?');
-    params.push(`${from} 00:00:00`);
+  // Fechas locales del negocio -> rango UTC.
+  if (from || to) {
+    const tz = settings.get('timezone');
+    const [start, end] = utcRange(from || '2000-01-01', to || '2100-12-31', tz);
+    where.push('ordered_at BETWEEN ? AND ?');
+    params.push(start, end);
   }
-  if (to) {
-    where.push('ordered_at <= ?');
-    params.push(`${to} 23:59:59`);
+  return { sql: where.length ? `WHERE ${where.join(' AND ')}` : '', params };
+}
+
+function list(opts = {}) {
+  const { sql, params } = filters(opts);
+  const limit = Math.min(500, Number(opts.limit) || 100);
+  const offset = Math.max(0, Number(opts.offset) || 0);
+  const orders = db.all(`SELECT * FROM web_orders ${sql} ORDER BY ordered_at DESC, id DESC LIMIT ? OFFSET ?`, ...params, limit, offset).map(parse);
+  const totals = db.one(
+    `SELECT COUNT(*) AS count,
+            SUM(CASE WHEN payment_status = 'paid' AND IFNULL(status, '') != 'cancelled' THEN total ELSE 0 END) AS paid_total,
+            SUM(CASE WHEN payment_status = 'paid' AND IFNULL(status, '') != 'cancelled' THEN 1 ELSE 0 END) AS paid_count
+     FROM web_orders ${sql}`,
+    ...params
+  );
+  return {
+    orders,
+    total: totals.count,
+    paidTotal: round2(totals.paid_total || 0),
+    paidCount: totals.paid_count || 0,
+    avgTicket: totals.paid_count ? round2(totals.paid_total / totals.paid_count) : 0,
+    offset,
+    limit,
+  };
+}
+
+// Meses con ventas (para el filtro), en hora local.
+function months() {
+  const tz = settings.get('timezone');
+  const counts = new Map();
+  for (const r of db.all('SELECT ordered_at, total, payment_status, status FROM web_orders WHERE ordered_at IS NOT NULL')) {
+    const m = (localDateOf(r.ordered_at, tz) || '').slice(0, 7);
+    if (!m) continue;
+    const c = counts.get(m) || { month: m, count: 0, total: 0 };
+    c.count++;
+    if (r.payment_status === 'paid' && r.status !== 'cancelled') c.total += r.total || 0;
+    counts.set(m, c);
   }
-  return db
-    .all(`SELECT * FROM web_orders ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY ordered_at DESC, id DESC LIMIT ?`, ...params, limit)
-    .map(parse);
+  return [...counts.values()].sort((a, b) => (a.month < b.month ? 1 : -1)).map((c) => ({ ...c, total: round2(c.total) }));
 }
 
 function get(id) {
@@ -288,4 +402,4 @@ async function verifyPayment(id) {
   }
 }
 
-module.exports = { processOrder, handleEvent, sync, list, get, stats, verifyPayment, toSql };
+module.exports = { processOrder, handleEvent, sync, list, months, get, stats, verifyPayment, toSql, startHistoryImport, historyStatus };

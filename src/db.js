@@ -340,6 +340,8 @@ const MIGRATIONS = [
   ['services', 'cost', 'REAL'],
   ['sale_items', 'unit_cost', 'REAL'],
   ['appointments', 'service_cost', 'REAL'],
+  ['clients', 'dni', 'TEXT'],
+  ['clients', 'tn_customer_id', 'TEXT'],
 ];
 
 function migrate(conn) {

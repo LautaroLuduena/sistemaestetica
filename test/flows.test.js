@@ -16,7 +16,7 @@ let base;
 let cookie;
 
 // ---- Simulación de las APIs de Mercado Pago y Tienda Nube ----
-const remote = { payments: {}, preferences: [], tnCalls: [], orders: {}, products: [], waMessages: [], waFail: null, orderList: [], categories: [], nextProductId: 900 };
+const remote = { payments: {}, preferences: [], tnCalls: [], orders: {}, products: [], waMessages: [], waFail: null, orderList: [], categories: [], nextProductId: 900, customers: [] };
 
 function reply(status, body) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -54,6 +54,10 @@ http.fetch = async (url, opts = {}) => {
   if (u.host === 'api.tiendanube.com') {
     const path = u.pathname.replace(/^\/v1\/\d+/, '');
     remote.tnCalls.push({ method: opts.method || 'GET', path, body: opts.body ? JSON.parse(opts.body) : null });
+    if (path === '/customers') {
+      if (remote.customersForbidden) return reply(403, { message: 'Forbidden' });
+      return reply(200, u.searchParams.get('page') === '1' ? remote.customers : []);
+    }
     if (remote.ordersForbidden && path.startsWith('/orders')) return reply(403, { code: 403, message: 'Forbidden', description: 'Forbidden' });
     const order = path.match(/^\/orders\/(\d+)$/);
     if (order) return reply(200, remote.orders[order[1]]);
@@ -751,5 +755,61 @@ test('Tienda Nube: si la app no tiene permiso de Orders se explica qué hacer', 
     assert.match(r.data.error, /Conectar con Tienda Nube/);
   } finally {
     remote.ordersForbidden = false;
+  }
+});
+
+test('historial completo de Tienda Nube: ventas viejas sin tocar el stock, clientes sin compras y filtros por mes', async () => {
+  const cr = db.one(`SELECT * FROM products WHERE sku = 'CR-1'`);
+  const old = (days) => new Date(Date.now() - days * 86400e3).toISOString().replace('Z', '+0000');
+  remote.orderList = [
+    fullOrder(9101, { created_at: old(400), paid_at: old(400), contact_email: 'vieja1@test.com', contact_phone: '1170001111', contact_name: 'Clienta Vieja' }),
+    fullOrder(9102, { created_at: old(370), paid_at: old(370), contact_email: 'vieja1@test.com', contact_phone: '1170001111', contact_name: 'Clienta Vieja' }),
+  ];
+  remote.customers = [
+    { id: 501, name: 'Sin Compras', email: 'sincompras@test.com', phone: '1170002222', identification: '27111222' },
+    { id: 502, name: 'Clienta Vieja', email: 'vieja1@test.com', phone: '1170001111' },
+  ];
+  const start = await call('/api/admin/web-orders/history', { method: 'POST', body: {} });
+  assert.equal(start.status, 200);
+  let st = start.data;
+  for (let i = 0; i < 50 && (st.running || !st.finishedAt); i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    st = (await call('/api/admin/web-orders/history')).data;
+  }
+  assert.equal(st.error, null);
+  assert.equal(st.orders, 2);
+  assert.equal(st.customers, 2);
+  assert.equal(db.one('SELECT stock FROM products WHERE id = ?', cr.id).stock, cr.stock, 'las ventas viejas no mueven el stock');
+  assert.equal(db.one(`SELECT stock_status FROM web_orders WHERE tn_order_id = '9101'`).stock_status, 'not_applied');
+
+  const sin = db.one(`SELECT * FROM clients WHERE email = 'sincompras@test.com'`);
+  assert.equal(sin.dni, '27111222');
+  assert.equal(db.one(`SELECT COUNT(*) AS n FROM clients WHERE email = 'vieja1@test.com'`).n, 1, 'no se duplica la clienta');
+
+  // Filtro por mes y totales del período.
+  const month = db.one(`SELECT substr(ordered_at, 1, 7) AS m FROM web_orders WHERE tn_order_id = '9101'`).m;
+  const list = (await call(`/api/admin/web-orders?month=${month}`)).data;
+  assert.ok(list.orders.some((o) => o.tn_order_id === '9101'));
+  assert.ok(list.months.some((m) => m.month === month && m.count >= 1));
+  assert.ok(list.paidTotal >= 20500);
+
+  // Historial de la clienta: sus 2 compras web.
+  const vieja = db.one(`SELECT id FROM clients WHERE email = 'vieja1@test.com'`);
+  const h = (await call(`/api/admin/clients/${vieja.id}/history`)).data;
+  assert.equal(h.webOrders.length, 2);
+  assert.equal(h.totals.web, 41000);
+  const listed = (await call('/api/admin/clients?q=vieja1&sort=spent')).data[0];
+  assert.equal(listed.web_purchases, 2);
+  assert.equal(listed.spent, 41000);
+
+  // Sin permiso de clientes: las ventas igual se importan y se avisa.
+  remote.customersForbidden = true;
+  try {
+    await call('/api/admin/web-orders/history', { method: 'POST', body: {} });
+    for (let i = 0; i < 50 && (st = (await call('/api/admin/web-orders/history')).data).running; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.match(st.customersError, /Customers \(lectura\)/);
+    assert.equal(st.error, null);
+  } finally {
+    remote.customersForbidden = false;
   }
 });

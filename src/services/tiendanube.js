@@ -37,6 +37,7 @@ function explainError(err, path, method) {
   if (err.status !== 401 && err.status !== 403) return err;
   let permiso = null;
   if (path.startsWith('/orders')) permiso = 'Orders (lectura)';
+  else if (path.startsWith('/customers')) permiso = 'Customers (lectura)';
   else if (path.startsWith('/products') || path.startsWith('/categories')) permiso = method === 'GET' ? 'Products (lectura)' : 'Products (escritura)';
   const msg =
     err.status === 401

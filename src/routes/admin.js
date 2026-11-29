@@ -221,21 +221,75 @@ router.post('/appointments/:id/deposit-link', async (req, res) => {
 
 // ---------- Clientas ----------
 
+// Clientas con su resumen: turnos, compras en el local y en la tienda online.
 router.get('/clients', (req, res) => {
   const q = `%${String(req.query.q || '').trim()}%`;
+  const order = {
+    name: 'c.name COLLATE NOCASE',
+    spent: 'spent DESC, c.name',
+    recent: 'last_activity IS NULL, last_activity DESC, c.name',
+    visits: 'visits DESC, c.name',
+  }[req.query.sort] || 'c.name COLLATE NOCASE';
   res.json(
     db.all(
-      `SELECT c.*, (SELECT COUNT(*) FROM appointments a WHERE a.client_id = c.id AND a.status IN ('confirmed','completed')) AS visits,
-              (SELECT MAX(date) FROM appointments a WHERE a.client_id = c.id AND a.status IN ('confirmed','completed')) AS last_visit
-       FROM clients c WHERE c.name LIKE ? OR c.phone LIKE ? OR c.email LIKE ? ORDER BY c.name LIMIT 200`,
-      q, q, q
-    )
+      `SELECT * FROM (
+         SELECT c.*,
+           (SELECT COUNT(*) FROM appointments a WHERE a.client_id = c.id AND a.status = 'completed') AS visits,
+           (SELECT MAX(date) FROM appointments a WHERE a.client_id = c.id AND a.status IN ('confirmed','completed')) AS last_visit,
+           (SELECT COUNT(*) FROM sales s WHERE s.client_id = c.id AND s.status = 'paid') AS local_purchases,
+           (SELECT COUNT(*) FROM web_orders w WHERE w.client_id = c.id AND w.payment_status = 'paid' AND IFNULL(w.status, '') != 'cancelled') AS web_purchases,
+           COALESCE((SELECT SUM(total) FROM sales s WHERE s.client_id = c.id AND s.status = 'paid'), 0)
+             + COALESCE((SELECT SUM(total) FROM web_orders w WHERE w.client_id = c.id AND w.payment_status = 'paid' AND IFNULL(w.status, '') != 'cancelled'), 0)
+             + COALESCE((SELECT SUM(deposit_paid) FROM appointments a WHERE a.client_id = c.id), 0) AS spent,
+           MAX(
+             COALESCE((SELECT MAX(date) FROM appointments a WHERE a.client_id = c.id AND a.status IN ('confirmed','completed')), ''),
+             COALESCE((SELECT MAX(substr(paid_at, 1, 10)) FROM sales s WHERE s.client_id = c.id AND s.status = 'paid'), ''),
+             COALESCE((SELECT MAX(substr(ordered_at, 1, 10)) FROM web_orders w WHERE w.client_id = c.id), '')
+           ) AS last_activity
+         FROM clients c
+         WHERE c.name LIKE ? OR c.phone LIKE ? OR c.email LIKE ? OR IFNULL(c.dni, '') LIKE ?
+       ) c ORDER BY ${order} LIMIT 500`,
+      q, q, q, q
+    ).map((c) => ({ ...c, last_activity: c.last_activity || null }))
   );
 });
 
+// Historial completo de una clienta.
+router.get('/clients/:id/history', (req, res) => {
+  const id = Number(req.params.id);
+  const client = db.one('SELECT * FROM clients WHERE id = ?', id);
+  if (!client) throw notFound();
+  const appointments = db.all(
+    `SELECT a.id, a.date, a.start_time, a.status, a.price, a.deposit_paid, a.balance_paid, s.name AS service_name
+     FROM appointments a JOIN services s ON s.id = a.service_id WHERE a.client_id = ? ORDER BY a.date DESC, a.start_time DESC`,
+    id
+  );
+  const sales = db.all(
+    `SELECT s.id, s.paid_at, s.created_at, s.total, s.payment_method, s.status,
+            (SELECT GROUP_CONCAT(quantity || 'x ' || description, ', ') FROM sale_items WHERE sale_id = s.id) AS detail
+     FROM sales s WHERE s.client_id = ? ORDER BY s.id DESC`,
+    id
+  );
+  const webOrders = db.all(
+    `SELECT id, number, ordered_at, total, payment_status, shipping_status, status, items FROM web_orders WHERE client_id = ? ORDER BY ordered_at DESC`,
+    id
+  ).map((w) => ({ ...w, detail: JSON.parse(w.items || '[]').map((i) => `${i.quantity}x ${i.name}${i.variant ? ` (${i.variant})` : ''}`).join(', '), items: undefined }));
+  const paidSales = sales.filter((s) => s.status === 'paid');
+  const paidWeb = webOrders.filter((w) => w.payment_status === 'paid' && w.status !== 'cancelled');
+  const totals = {
+    visits: appointments.filter((a) => a.status === 'completed').length,
+    deposits: appointments.reduce((t, a) => t + (a.deposit_paid || 0), 0),
+    local: paidSales.reduce((t, s) => t + s.total, 0),
+    web: paidWeb.reduce((t, w) => t + (w.total || 0), 0),
+  };
+  totals.spent = Math.round((totals.deposits + totals.local + totals.web) * 100) / 100;
+  res.json({ client, appointments, sales, webOrders, totals });
+});
+
 function clientInput(body, id = null) {
-  const { name, phone, email, notes } = body || {};
+  const { name, phone, email, notes, dni } = body || {};
   const data = {
+    dni: String(dni || '').replace(/[^\dA-Za-z]/g, '') || null,
     name: requireText(name, 'el nombre'),
     phone: agenda.normalizePhone(phone) || null,
     email: String(email || '').trim().toLowerCase() || null,
@@ -253,7 +307,7 @@ function clientInput(body, id = null) {
 
 router.post('/clients', (req, res) => {
   const c = clientInput(req.body);
-  const r = db.run('INSERT INTO clients (name, phone, email, notes) VALUES (?, ?, ?, ?)', c.name, c.phone, c.email, c.notes);
+  const r = db.run('INSERT INTO clients (name, phone, email, notes, dni) VALUES (?, ?, ?, ?, ?)', c.name, c.phone, c.email, c.notes, c.dni);
   res.status(201).json(db.one('SELECT * FROM clients WHERE id = ?', Number(r.lastInsertRowid)));
 });
 
@@ -261,7 +315,7 @@ router.put('/clients/:id', (req, res) => {
   const id = Number(req.params.id);
   if (!db.one('SELECT 1 FROM clients WHERE id = ?', id)) throw notFound();
   const c = clientInput(req.body, id);
-  db.run('UPDATE clients SET name = ?, phone = ?, email = ?, notes = ? WHERE id = ?', c.name, c.phone, c.email, c.notes, id);
+  db.run('UPDATE clients SET name = ?, phone = ?, email = ?, notes = ?, dni = ? WHERE id = ?', c.name, c.phone, c.email, c.notes, c.dni, id);
   res.json(db.one('SELECT * FROM clients WHERE id = ?', id));
 });
 
@@ -442,9 +496,27 @@ router.post('/sales/:id/cancel', (req, res) => res.json(cash.cancelSale(Number(r
 // ---------- Ventas web (Tienda Nube) ----------
 
 router.get('/web-orders', (req, res) => {
-  const { q, payment, shipping, status, from, to } = req.query;
-  res.json({ orders: weborders.list({ q, payment, shipping, status, from, to }), stats: weborders.stats(), connected: tn.isConfigured(), lastSync: settings.get('tn_orders_last_sync') });
+  const { q, payment, shipping, status, month, offset, limit } = req.query;
+  let { from, to } = req.query;
+  // month = "2026-10": todo ese mes.
+  if (/^\d{4}-\d{2}$/.test(String(month || ''))) {
+    const [y, m] = month.split('-').map(Number);
+    from = `${month}-01`;
+    to = `${month}-${String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, '0')}`;
+  }
+  res.json({
+    ...weborders.list({ q, payment, shipping, status, from, to, offset, limit }),
+    stats: weborders.stats(),
+    months: weborders.months(),
+    connected: tn.isConfigured(),
+    lastSync: settings.get('tn_orders_last_sync'),
+    history: weborders.historyStatus(),
+  });
 });
+
+// Historial completo de Tienda Nube (ventas y clientes), en segundo plano.
+router.post('/web-orders/history', (req, res) => res.json(weborders.startHistoryImport()));
+router.get('/web-orders/history', (req, res) => res.json(weborders.historyStatus()));
 
 router.post('/web-orders/sync', async (req, res) => res.json(await weborders.sync({ days: Math.min(180, Number(req.body && req.body.days) || 30) })));
 

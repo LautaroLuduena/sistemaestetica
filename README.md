@@ -130,6 +130,10 @@ Cada venta de Tienda Nube aparece en la sección **Ventas web** con todo lo nece
 - **Productos:** detalle con SKU, cantidades, precios, descuentos, envío y total, y si cada producto está vinculado al stock.
 - **Pago:** estado en Tienda Nube, medio, cuotas, N° de operación y fecha. Si se cobró con Mercado Pago en la misma cuenta, el botón **Corroborar pago en Mercado Pago** consulta el pago real (estado, importe cobrado, neto recibido) y avisa si no coincide con el total.
 
+**Historial completo:** el botón *Importar historial completo* (en Ventas web) trae todas las ventas de la tienda desde el inicio y todos los clientes (también los que nunca compraron; requiere el permiso **Customers** de lectura en la app). Las ventas anteriores a la conexión se guardan como historial **sin modificar el stock**. Las ventas se pueden filtrar por mes o por fechas, con el total cobrado y el ticket promedio del período.
+
+**Clientas:** cada clienta muestra sus turnos, compras en el local y compras web, el total gastado y la última actividad; el botón *Historial* abre el detalle completo.
+
 Las ventas llegan al instante por webhook (`order/created`, `order/paid`, `order/updated`, `order/packed`, `order/fulfilled`, `order/cancelled`) y, como respaldo, el sistema consulta Tienda Nube cada 5 minutos. La primera sincronización trae los últimos 30 días como historial **sin mover el stock**. Las ventas web no se suman a la caja del local (se cobran online).
 
 ## Resultados (ganancias)
