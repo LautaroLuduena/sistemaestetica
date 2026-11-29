@@ -22,10 +22,30 @@ const isConfigured = () => Boolean(settings.get('tn_store_id') && settings.get('
 function call(path, opts = {}) {
   const { storeId, accessToken } = credentials();
   const ua = settings.get('tn_user_agent') || `${settings.get('business_name') || 'Sistema Estetica'} (sistema-estetica)`;
-  return http.json(`${API}/${storeId}${path}`, {
-    ...opts,
-    headers: { Authentication: `bearer ${accessToken}`, 'User-Agent': ua, ...(opts.headers || {}) },
-  });
+  return http
+    .json(`${API}/${storeId}${path}`, {
+      ...opts,
+      headers: { Authentication: `bearer ${accessToken}`, 'User-Agent': ua, ...(opts.headers || {}) },
+    })
+    .catch((err) => {
+      throw explainError(err, path, opts.method || 'GET');
+    });
+}
+
+// Traduce los rechazos de permisos de Tienda Nube a un mensaje que diga qué hacer.
+function explainError(err, path, method) {
+  if (err.status !== 401 && err.status !== 403) return err;
+  let permiso = null;
+  if (path.startsWith('/orders')) permiso = 'Orders (lectura)';
+  else if (path.startsWith('/products') || path.startsWith('/categories')) permiso = method === 'GET' ? 'Products (lectura)' : 'Products (escritura)';
+  const msg =
+    err.status === 401
+      ? 'Tienda Nube rechazó la conexión (el acceso venció o se desinstaló la app). Volvé a tocar "Conectar con Tienda Nube" en Configuración.'
+      : `Tienda Nube no le da permiso a la app${permiso ? ` para ${permiso}` : ''}. En el Portal de Socios, editá la app y activá ese permiso; después volvé a tocar "Conectar con Tienda Nube" en Configuración para que el permiso nuevo se aplique.`;
+  const out = new HttpError(502, msg);
+  out.status = 502;
+  out.remoteStatus = err.status;
+  return out;
 }
 
 const text = (v) => (v && typeof v === 'object' ? v[LANG] ?? Object.values(v)[0] ?? '' : v ?? '');

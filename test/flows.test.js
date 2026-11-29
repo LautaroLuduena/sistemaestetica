@@ -54,6 +54,7 @@ http.fetch = async (url, opts = {}) => {
   if (u.host === 'api.tiendanube.com') {
     const path = u.pathname.replace(/^\/v1\/\d+/, '');
     remote.tnCalls.push({ method: opts.method || 'GET', path, body: opts.body ? JSON.parse(opts.body) : null });
+    if (remote.ordersForbidden && path.startsWith('/orders')) return reply(403, { code: 403, message: 'Forbidden', description: 'Forbidden' });
     const order = path.match(/^\/orders\/(\d+)$/);
     if (order) return reply(200, remote.orders[order[1]]);
     if (path === '/orders') return reply(200, u.searchParams.get('page') === '1' ? remote.orderList : []);
@@ -739,4 +740,16 @@ test('clientas: alta manual, validaciones y duplicados', async () => {
   // Turno para la clienta creada: no se duplica.
   const appt = await call('/api/admin/appointments', { method: 'POST', body: { serviceId: 1, date: addDays(day(), 8), time: '10:00', name: 'Juana P.', phone: '1140001234' } });
   assert.equal(appt.data.client_id, ok.data.id);
+});
+
+test('Tienda Nube: si la app no tiene permiso de Orders se explica qué hacer', async () => {
+  remote.ordersForbidden = true;
+  try {
+    const r = await call('/api/admin/web-orders/sync', { method: 'POST', body: {} });
+    assert.equal(r.status, 502);
+    assert.match(r.data.error, /permiso a la app para Orders \(lectura\)/);
+    assert.match(r.data.error, /Conectar con Tienda Nube/);
+  } finally {
+    remote.ordersForbidden = false;
+  }
 });
