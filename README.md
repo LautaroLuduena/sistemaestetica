@@ -5,6 +5,7 @@ Sistema web para un centro de estética / bronceado con:
 - **Reservas online**: las clientas eligen servicio, día y horario, y pagan una **seña con Mercado Pago** para confirmar el turno.
 - **Agenda**: turnos web y cargados en el local, reprogramación, cancelación con devolución de seña, "no vino", link de pago de seña por WhatsApp.
 - **Inventario**: categorías y subcategorías, artículos con marca, descripción, 1 a 3 fotos, precio y precio promocional, peso y medidas, y variantes (tamaño, color, etc.). Ajustes de stock (entrada, salida/rotura, conteo físico), historial de movimientos, alertas de stock mínimo y descuentos por porcentaje. Sin módulo de compras.
+- **Comandera**: en *Configuración → Comandera* se elige cómo imprimir el ticket: **directo por USB sin driver** (ESC/POS desde Chrome; ideal en Mac, Android o Chromebook: imprime sin ventanas y corta el papel) o con la ventana de impresión del navegador (si la comandera tiene driver). Incluye vista previa, ticket de prueba y guía.
 - **Caja**: siempre abierta (sin apertura ni cierre; arqueo opcional para contar el efectivo). Para cobrar se busca el producto, servicio o la clienta con turno hoy, se elige la clienta y se imprime un **ticket no fiscal** (58 u 80 mm). Señas, ingresos/egresos y cobro con **link/QR de Mercado Pago**.
 - **Tienda Nube**: los productos y el stock se replican en la tienda online, y las ventas de la web descuentan el stock del sistema.
 - **Resultados**: ingresos, costo de lo vendido, ganancia bruta, gastos y ganancia neta por período, con detalle por servicio, por producto, por canal y por categoría de gasto.
@@ -162,6 +163,7 @@ src/
     agenda.js          disponibilidad, reservas y estados de turnos
     payments.js        señas, cobros y verificación automática de pagos
     whatsapp.js        confirmación de turnos por WhatsApp (API de Meta)
+  (public/admin/escpos.js: tickets ESC/POS e impresión directa por USB)
     mercadopago.js     cliente de la API de Mercado Pago
     tiendanube.js      cliente y sincronización con Tienda Nube
     weborders.js       ventas web (órdenes de Tienda Nube)

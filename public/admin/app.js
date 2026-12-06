@@ -906,7 +906,18 @@ function printHtml(html) {
 async function printTicket(saleId) {
   const [sale, cfg] = await Promise.all([adminApi(`/api/admin/sales/${saleId}`), app.ticketCfg || adminApi('/api/admin/settings')]);
   app.ticketCfg = cfg;
-  printHtml(ticketHtml(sale, cfg));
+  return printSale(sale, cfg);
+}
+
+// Imprime con el modo elegido en Configuración → Comandera.
+async function printSale(sale, cfg) {
+  if (cfg.ticket_mode !== 'usb') return printHtml(ticketHtml(sale, cfg));
+  if (!UsbPrinter.supported()) return toast('La impresión directa por USB necesita Google Chrome (o Edge).', 'error');
+  try {
+    await UsbPrinter.print(escposTicket(sale, cfg, { methodLabels: METHOD_LABELS }));
+  } catch (err) {
+    toast(`No se pudo imprimir: ${err.message}`, 'error');
+  }
 }
 
 // Venta de ejemplo para la vista previa y el ticket de prueba de la comandera.
@@ -2798,18 +2809,41 @@ const CONFIG_TABS = {
   async comandera() {
     const s = await adminApi('/api/admin/settings');
     const panelUrl = `${location.origin}/admin/`;
+    const usbOk = UsbPrinter.supported();
+    const mode = s.ticket_mode === 'usb' ? 'usb' : 'browser';
     $('#tab').innerHTML = `
     <div class="grid split">
       <form class="card" id="f">
         <h2>Comandera (impresora de tickets)</h2>
+        <label>¿Cómo imprimir?<select name="ticket_mode">
+          <option value="usb" ${mode === 'usb' ? 'selected' : ''}>Directo por USB, sin driver (recomendado en Mac)</option>
+          <option value="browser" ${mode === 'browser' ? 'selected' : ''}>Con la ventana de impresión (la comandera tiene driver instalado)</option>
+        </select></label>
+
+        <div id="usb-box" class="${mode === 'usb' ? '' : 'hidden'}">
+          ${
+            usbOk
+              ? `<div class="row" style="margin-bottom:0.8rem"><button type="button" id="usb-connect">Conectar comandera USB</button><span id="usb-status" class="muted">Buscando…</span></div>`
+              : '<div class="alert warn">Para imprimir directo por USB abrí el sistema con <b>Google Chrome</b> (o Microsoft Edge). Safari y Firefox no lo permiten.</div>'
+          }
+          <div class="grid cols-2">
+            <label>Tildes y eñes<select name="ticket_codepage">
+              <option value="cp850" ${s.ticket_codepage !== 'cp1252' && s.ticket_codepage !== 'ascii' ? 'selected' : ''}>Español (la mayoría de las comanderas)</option>
+              <option value="cp1252" ${s.ticket_codepage === 'cp1252' ? 'selected' : ''}>Español (alternativa)</option>
+              <option value="ascii" ${s.ticket_codepage === 'ascii' ? 'selected' : ''}>Sin tildes (si salen símbolos raros)</option>
+            </select></label>
+            <label class="check" style="margin-top:1.6rem"><input type="checkbox" name="ticket_cut" ${s.ticket_cut !== '0' ? 'checked' : ''} /> Cortar el papel al terminar</label>
+          </div>
+        </div>
+
         <div class="grid cols-2">
           <label>Ancho del papel<select name="ticket_width">
             <option value="80" ${s.ticket_width !== '58' ? 'selected' : ''}>80 mm (el más común)</option>
             <option value="58" ${s.ticket_width === '58' ? 'selected' : ''}>58 mm (rollo chico)</option></select></label>
-          <label>Tamaño de letra<select name="ticket_font">
+          <label class="browser-only ${mode === 'browser' ? '' : 'hidden'}">Tamaño de letra<select name="ticket_font">
             ${[['chico', 'Chica'], ['normal', 'Normal'], ['grande', 'Grande']].map(([k, l]) => `<option value="${k}" ${s.ticket_font === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
         </div>
-        <div class="grid cols-2">
+        <div class="grid cols-2 browser-only ${mode === 'browser' ? '' : 'hidden'}">
           <label>Ancho que imprime (mm) <small class="muted">(vacío = automático)</small>
             <input name="ticket_print_width" type="number" min="30" max="80" step="1" value="${esc(s.ticket_print_width)}" placeholder="${s.ticket_width === '58' ? '48' : '72'}" /></label>
           <label>Correr a la derecha (mm)<input name="ticket_offset" type="number" min="0" max="10" step="0.5" value="${esc(s.ticket_offset)}" /></label>
@@ -2819,60 +2853,89 @@ const CONFIG_TABS = {
         <p class="muted">El nombre, la dirección y el teléfono del ticket salen de "Negocio y agenda".</p>
         <div class="row end"><button type="button" class="secondary" id="test">Imprimir ticket de prueba</button><button>Guardar</button></div>
       </form>
-      <div class="card"><h2>Vista previa</h2><iframe id="preview" class="ticket-preview" title="Vista previa del ticket"></iframe></div>
+      <div class="card"><h2>Vista previa</h2><iframe id="preview" class="ticket-preview" title="Vista previa del ticket"></iframe>
+        <p class="muted usb-only ${mode === 'usb' ? '' : 'hidden'}" style="margin-bottom:0">En modo USB la comandera usa su propia letra: el ticket sale con este contenido, en letra de comandera.</p></div>
     </div>
 
-    <div class="card guide">
-      <h2>Cómo dejar la comandera lista (una sola vez)</h2>
+    <div class="card guide usb-only ${mode === 'usb' ? '' : 'hidden'}">
+      <h2>Imprimir directo por USB (sin driver)</h2>
       <ol>
-        <li><b>Instalá la comandera en la computadora</b> con el programa (driver) que trae la impresora o que se baja de la página del fabricante.
-          Al terminar tiene que aparecer en <i>Configuración → Impresoras</i> (Windows) o <i>Ajustes del Sistema → Impresoras</i> (Mac).
-          Imprimí una página de prueba desde ahí para confirmar que funciona.</li>
-        <li><b>Ponela como impresora predeterminada</b> (en esa misma pantalla, "Establecer como predeterminada").
-          En sus <i>Preferencias de impresión</i>, elegí el papel de <b>80 mm</b> (o 58 mm), tipo "rollo" o "80 x 297", y activá el <b>corte automático</b> si lo tiene.</li>
-        <li><b>Hacé la primera impresión</b> con el botón <i>Imprimir ticket de prueba</i>. En la ventana de Chrome:
-          <ul>
-            <li><b>Destino:</b> tu comandera.</li>
-            <li>Abrí <b>Más configuración</b> → <b>Márgenes: Ninguno</b>, <b>Escala: Predeterminada</b> y <b>destildá "Encabezados y pies de página"</b>.</li>
-          </ul>
-          Chrome recuerda estas opciones para las próximas veces.</li>
-        <li><b>Recomendado: imprimir sin que aparezca la ventana.</b> Así, cada ticket sale directo por la comandera al cobrar.
-          <ul>
-            <li><b>Windows:</b> cerrá Chrome. En el escritorio: clic derecho → <i>Nuevo → Acceso directo</i>, y pegá:
-              <div class="copy-row"><code id="win-cmd">"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --kiosk-printing ${esc(panelUrl)}</code><button type="button" class="secondary small" data-copy="win-cmd">Copiar</button></div>
-              Ponele de nombre "Caja" y abrí el sistema siempre desde ese acceso directo.</li>
-            <li><b>Mac:</b> cerrá Chrome (Cmd + Q) y abrí la aplicación Terminal; pegá esto y apretá Enter:
-              <div class="copy-row"><code id="mac-cmd">open -a "Google Chrome" --args --kiosk-printing ${esc(panelUrl)}</code><button type="button" class="secondary small" data-copy="mac-cmd">Copiar</button></div></li>
-          </ul>
-          Con este modo, los tickets salen por la <b>impresora predeterminada</b> sin preguntar. En Caja tildá <b>"Imprimir ticket al cobrar"</b>.</li>
+        <li><b>Si agregaste la comandera en la Mac</b> (Ajustes del Sistema → Impresoras), <b>quitala de ahí</b> con el botón "−": así queda libre para el sistema.</li>
+        <li>Enchufá la comandera por USB, prendela y abrí el sistema en <b>Google Chrome</b>.</li>
+        <li>Arriba elegí <b>"Directo por USB, sin driver"</b>, tocá <b>Conectar comandera USB</b> y elegila de la lista (suele aparecer como "Printer", "POS58/POS80", "USB Printer" o la marca). Tocá <b>Guardar</b>.</li>
+        <li>Tocá <b>Imprimir ticket de prueba</b>. Sale directo, sin ventanas, y corta el papel.</li>
+        <li>En <b>Caja</b> tildá <b>"Imprimir ticket al cobrar"</b> y listo: cada venta imprime sola.</li>
       </ol>
       <h3>Si algo sale mal</h3>
       <table>
-        <tr><td><b>Se corta a la derecha</b></td><td>Bajá "Ancho que imprime" (ej. de 72 a 68).</td></tr>
-        <tr><td><b>Se corta a la izquierda</b></td><td>Subí "Correr a la derecha" (ej. 2 mm).</td></tr>
-        <tr><td><b>La letra es muy chica o muy grande</b></td><td>Cambiá "Tamaño de letra" y revisá que en Chrome la escala esté en "Predeterminada".</td></tr>
-        <tr><td><b>Imprime muy clarito</b></td><td>Activá "Letra en negrita". Si sigue igual, revisá que el papel sea térmico y esté del lado correcto.</td></tr>
-        <tr><td><b>Sale una hoja larga en blanco</b></td><td>En las preferencias de la impresora elegí el papel tipo rollo / 80 x 297 y el corte automático.</td></tr>
-        <tr><td><b>Imprime la fecha o el link de la página</b></td><td>En Chrome → Más configuración, destildá "Encabezados y pies de página".</td></tr>
-        <tr><td><b>Sale por otra impresora</b></td><td>Poné la comandera como predeterminada, o elegila en "Destino" la primera vez.</td></tr>
+        <tr><td><b>No aparece en la lista</b></td><td>Revisá el cable y que esté prendida; probá otro puerto USB. Tiene que ser Chrome o Edge.</td></tr>
+        <tr><td><b>"La compu está usando la comandera"</b></td><td>Quitala de Ajustes del Sistema → Impresoras, desenchufala y volvé a enchufarla.</td></tr>
+        <tr><td><b>Salen símbolos raros en lugar de tildes</b></td><td>Cambiá "Tildes y eñes" a la alternativa o a "Sin tildes".</td></tr>
+        <tr><td><b>No corta el papel</b></td><td>Algunas comanderas no tienen cortador: destildá "Cortar el papel" y cortá a mano.</td></tr>
+        <tr><td><b>Cada computadora nueva</b></td><td>Hay que tocar "Conectar comandera USB" una vez en cada compu/navegador.</td></tr>
+      </table>
+    </div>
+
+    <div class="card guide browser-only ${mode === 'browser' ? '' : 'hidden'}">
+      <h2>Imprimir con la ventana de impresión (con driver)</h2>
+      <ol>
+        <li><b>Instalá la comandera en la computadora</b> con el driver del fabricante y ponela como <b>impresora predeterminada</b>. En sus preferencias elegí papel de 80 mm (o 58 mm) tipo rollo y el corte automático.</li>
+        <li>Tocá <b>Imprimir ticket de prueba</b>. En la ventana de Chrome: <b>Destino</b> = tu comandera; <b>Más configuración</b> → Márgenes <b>Ninguno</b>, Escala <b>Predeterminada</b> y destildá <b>"Encabezados y pies de página"</b>. Chrome lo recuerda.</li>
+        <li><b>Para que no aparezca la ventana</b>, abrí el sistema así:
+          <ul>
+            <li><b>Windows</b> (acceso directo nuevo en el escritorio):
+              <div class="copy-row"><code id="win-cmd">"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --kiosk-printing ${esc(panelUrl)}</code><button type="button" class="secondary small" data-copy="win-cmd">Copiar</button></div></li>
+            <li><b>Mac</b> (cerrá Chrome y pegá en la Terminal):
+              <div class="copy-row"><code id="mac-cmd">open -a "Google Chrome" --args --kiosk-printing ${esc(panelUrl)}</code><button type="button" class="secondary small" data-copy="mac-cmd">Copiar</button></div></li>
+          </ul></li>
+      </ol>
+      <table>
+        <tr><td><b>Sale cortado en tiras o con símbolos</b></td><td>La compu no tiene el driver de la comandera: usá el modo <b>Directo por USB</b>.</td></tr>
+        <tr><td><b>Se corta a la derecha / izquierda</b></td><td>Bajá "Ancho que imprime" (ej. 68) o subí "Correr a la derecha" (ej. 2).</td></tr>
+        <tr><td><b>Sale una hoja larga en blanco</b></td><td>En las preferencias de la impresora elegí papel tipo rollo y corte automático.</td></tr>
+        <tr><td><b>Imprime la fecha o el link</b></td><td>Destildá "Encabezados y pies de página" en Chrome.</td></tr>
       </table>
     </div>`;
     const f = $('#f');
     const current = () => {
       const v = formData(f);
       v.ticket_bold = f.ticket_bold.checked ? '1' : '0';
+      v.ticket_cut = f.ticket_cut.checked ? '1' : '0';
       return { ...s, ...v };
     };
     const preview = () => {
-      $('#preview').srcdoc = ticketHtml(SAMPLE_SALE, current());
+      $('#preview').srcdoc = ticketHtml(SAMPLE_SALE, { ...current(), ticket_print_width: '', ticket_offset: '0' });
     };
+    const applyMode = () => {
+      const usb = f.ticket_mode.value === 'usb';
+      $('#usb-box').classList.toggle('hidden', !usb);
+      $$('.usb-only').forEach((el) => el.classList.toggle('hidden', !usb));
+      $$('.browser-only').forEach((el) => el.classList.toggle('hidden', usb));
+    };
+    const showDevice = async () => {
+      if (!usbOk || !$('#usb-status')) return;
+      const d = await UsbPrinter.device().catch(() => null);
+      $('#usb-status').innerHTML = d
+        ? `<span class="badge ok">Conectada</span> ${esc(d.productName || 'Comandera USB')}${d.manufacturerName ? ` (${esc(d.manufacturerName)})` : ''}`
+        : 'Todavía no conectaste la comandera en esta computadora.';
+    };
+    f.ticket_mode.onchange = () => (applyMode(), preview());
     f.oninput = preview;
     f.onchange = preview;
     preview();
-    $('#test').onclick = () => printHtml(ticketHtml(SAMPLE_SALE, current()));
-    $$('[data-copy]').forEach(
-      (b) => (b.onclick = () => navigator.clipboard.writeText($(`#${b.dataset.copy}`).textContent).then(() => toast('Copiado')))
-    );
+    showDevice();
+    if ($('#usb-connect'))
+      $('#usb-connect').onclick = async () => {
+        try {
+          await UsbPrinter.choose();
+          toast('Comandera conectada');
+        } catch (err) {
+          if (err && err.name !== 'NotFoundError') toast(err.message, 'error'); // NotFoundError = cerró la lista sin elegir
+        }
+        showDevice();
+      };
+    $('#test').onclick = () => printSale(SAMPLE_SALE, current());
+    $$('[data-copy]').forEach((b) => (b.onclick = () => navigator.clipboard.writeText($(`#${b.dataset.copy}`).textContent).then(() => toast('Copiado'))));
     f.onsubmit = async (e) => {
       e.preventDefault();
       if (await saveSettings(f, 'Comandera guardada')) CONFIG_TABS.comandera();

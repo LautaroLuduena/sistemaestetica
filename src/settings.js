@@ -24,6 +24,9 @@ const DEFAULTS = {
   ticket_font: 'normal', // chico | normal | grande
   ticket_bold: '0', // letra en negrita (las térmicas a veces imprimen muy claro)
   ticket_offset: '0', // mm para correr el ticket a la derecha si sale cortado a la izquierda
+  ticket_mode: 'browser', // browser = ventana de impresión (con driver) | usb = directo por USB (ESC/POS, sin driver)
+  ticket_codepage: 'cp850', // tabla de caracteres para tildes en modo USB: cp850 | cp1252 | ascii
+  ticket_cut: '1', // cortar el papel al terminar (modo USB)
 
   // Mercado Pago
   mp_access_token: '',
