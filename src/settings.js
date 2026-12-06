@@ -20,6 +20,10 @@ const DEFAULTS = {
   // Ticket (comprobante no fiscal)
   ticket_width: '80', // mm: 80 o 58 (impresoras térmicas)
   ticket_footer: '¡Gracias por tu visita!',
+  ticket_print_width: '', // mm imprimibles (vacío = automático: 72 en papel de 80, 48 en papel de 58)
+  ticket_font: 'normal', // chico | normal | grande
+  ticket_bold: '0', // letra en negrita (las térmicas a veces imprimen muy claro)
+  ticket_offset: '0', // mm para correr el ticket a la derecha si sale cortado a la izquierda
 
   // Mercado Pago
   mp_access_token: '',

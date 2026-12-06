@@ -834,21 +834,31 @@ function saleDoneModal(sale) {
   $('#print', m).onclick = () => printTicket(sale.id);
 }
 
-// Ticket no fiscal para impresora térmica (58 u 80 mm) o impresora común.
-async function printTicket(saleId) {
-  const [sale, cfg] = await Promise.all([adminApi(`/api/admin/sales/${saleId}`), app.ticketCfg || adminApi('/api/admin/settings')]);
-  app.ticketCfg = cfg;
-  const width = Number(cfg.ticket_width) === 58 ? 58 : 80;
+// Ticket no fiscal para impresora térmica (comandera de 58 u 80 mm) o impresora común.
+function ticketHtml(sale, cfg) {
+  const paper = Number(cfg.ticket_width) === 58 ? 58 : 80;
+  // Área que realmente imprime el cabezal (las de 80 mm imprimen ~72 mm; las de 58 mm, ~48 mm).
+  const printable = Math.min(paper, Number(cfg.ticket_print_width) || (paper === 58 ? 48 : 72));
+  const offset = Math.max(0, Math.min(10, Number(cfg.ticket_offset) || 0));
+  const base = { chico: paper === 58 ? 10 : 11, normal: paper === 58 ? 11 : 12.5, grande: paper === 58 ? 13 : 15 }[cfg.ticket_font] || 12.5;
   const money = (n) => fmtMoney(n).replace(/\s/g, ' ');
-  const when = new Date(`${String(sale.paid_at || sale.created_at).replace(' ', 'T')}Z`).toLocaleString('es-AR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
-  const html = `<!doctype html><html><head><meta charset="utf-8"><title>Ticket ${sale.id}</title><style>
-    @page { size: ${width}mm auto; margin: 0; }
+  const when = new Date(`${String(sale.paid_at || sale.created_at).replace(' ', 'T')}Z`).toLocaleString('es-AR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Ticket ${sale.id}</title><style>
+    @page { size: ${paper}mm auto; margin: 0; }
     * { box-sizing: border-box; }
-    body { width: ${width}mm; margin: 0; padding: 4mm 3mm; font: ${width === 58 ? 11 : 12}px/1.35 'Courier New', monospace; color: #000; }
-    .c { text-align: center; } .b { font-weight: bold; } .big { font-size: 1.25em; }
-    hr { border: 0; border-top: 1px dashed #000; margin: 2mm 0; }
-    table { width: 100%; border-collapse: collapse; } td { vertical-align: top; padding: 0.4mm 0; } td.r { text-align: right; white-space: nowrap; padding-left: 2mm; }
-    .small { font-size: 0.9em; }
+    html, body { margin: 0; padding: 0; background: #fff; }
+    body { width: ${printable}mm; margin-left: ${offset}mm; padding: 2mm 0 6mm; font: ${base}px/1.35 'Courier New', Courier, monospace;
+      color: #000; ${cfg.ticket_bold === '1' ? 'font-weight: bold;' : ''} -webkit-print-color-adjust: exact; }
+    .c { text-align: center; } .b { font-weight: bold; } .big { font-size: 1.3em; }
+    hr { border: 0; border-top: 1px dashed #000; margin: 1.5mm 0; }
+    table { width: 100%; border-collapse: collapse; } td { vertical-align: top; padding: 0.3mm 0; word-break: break-word; }
+    td.r { text-align: right; white-space: nowrap; padding-left: 2mm; } .small { font-size: 0.88em; }
   </style></head><body>
     <div class="c b big">${esc(cfg.business_name || '')}</div>
     ${cfg.business_address ? `<div class="c small">${esc(cfg.business_address)}</div>` : ''}
@@ -872,8 +882,12 @@ async function printTicket(saleId) {
     </table>
     <hr>
     ${cfg.ticket_footer ? `<div class="c">${esc(cfg.ticket_footer)}</div>` : ''}
-    <div class="c small" style="margin-top:2mm">Comprobante no válido como factura</div>
+    <div class="c small" style="margin-top:1.5mm">Comprobante no válido como factura</div>
   </body></html>`;
+}
+
+// Imprime un HTML desde un iframe oculto (sin abrir ventanas nuevas).
+function printHtml(html) {
   let frame = $('#ticket-frame');
   if (!frame) {
     frame = document.createElement('iframe');
@@ -888,6 +902,27 @@ async function printTicket(saleId) {
   };
   frame.srcdoc = html;
 }
+
+async function printTicket(saleId) {
+  const [sale, cfg] = await Promise.all([adminApi(`/api/admin/sales/${saleId}`), app.ticketCfg || adminApi('/api/admin/settings')]);
+  app.ticketCfg = cfg;
+  printHtml(ticketHtml(sale, cfg));
+}
+
+// Venta de ejemplo para la vista previa y el ticket de prueba de la comandera.
+const SAMPLE_SALE = {
+  id: 123,
+  paid_at: new Date().toISOString().replace('T', ' ').slice(0, 19),
+  client_name: 'María Pérez',
+  items: [
+    { description: 'Bronceado orgánico (spray)', quantity: 1, unit_price: 25000, subtotal: 25000 },
+    { description: 'Crema post solar 200ml', quantity: 2, unit_price: 12000, subtotal: 24000 },
+  ],
+  subtotal: 49000,
+  discount: 1000,
+  total: 48000,
+  payment_method: 'efectivo',
+};
 
 function showPaymentQr(sale, link) {
   const m = modal(`<h2>Cobro con Mercado Pago</h2>
@@ -2593,6 +2628,7 @@ VIEWS.config = async () => {
     ['horarios', 'Horarios'],
     ['mp', 'Mercado Pago'],
     ['wa', 'WhatsApp'],
+    ['comandera', 'Comandera'],
     ['tn', 'Tienda Nube'],
     ['usuarios', 'Usuarios'],
   ];
@@ -2623,11 +2659,7 @@ const CONFIG_TABS = {
       <label>Dirección<input name="business_address" value="${esc(s.business_address)}" /></label>
       <label>URL pública del sistema (https)<input name="public_url" value="${esc(s.public_url)}" placeholder="https://turnos.miestetica.com.ar" />
         <small>Necesaria para que Mercado Pago y Tienda Nube avisen los pagos y ventas automáticamente.</small></label>
-      <h2 style="margin-top:1rem">Ticket de venta</h2>
-      <div class="grid cols-2">
-        <label>Ancho del papel<select name="ticket_width"><option value="80" ${s.ticket_width !== '58' ? 'selected' : ''}>80 mm (térmica estándar / impresora común)</option><option value="58" ${s.ticket_width === '58' ? 'selected' : ''}>58 mm (térmica chica)</option></select></label>
-        <label>Mensaje al pie del ticket<input name="ticket_footer" value="${esc(s.ticket_footer)}" /></label>
-      </div>
+      <p class="muted">La impresora de tickets se configura en la pestaña <a href="#config?tab=comandera">Comandera</a>.</p>
       <h2 style="margin-top:1rem">Reservas online</h2>
       <div class="grid cols-3">
         <label>Intervalo entre turnos (min)<input name="slot_interval_min" type="number" min="5" value="${esc(s.slot_interval_min)}" /></label>
@@ -2760,6 +2792,90 @@ const CONFIG_TABS = {
     $('#test').onclick = async () => {
       const r = await act(() => adminApi('/api/admin/integrations/mercadopago/test', { method: 'POST' }));
       if (r) toast(`Conectado a la cuenta ${r.account}${r.test ? ' (modo prueba)' : ''}`);
+    };
+  },
+
+  async comandera() {
+    const s = await adminApi('/api/admin/settings');
+    const panelUrl = `${location.origin}/admin/`;
+    $('#tab').innerHTML = `
+    <div class="grid split">
+      <form class="card" id="f">
+        <h2>Comandera (impresora de tickets)</h2>
+        <div class="grid cols-2">
+          <label>Ancho del papel<select name="ticket_width">
+            <option value="80" ${s.ticket_width !== '58' ? 'selected' : ''}>80 mm (el más común)</option>
+            <option value="58" ${s.ticket_width === '58' ? 'selected' : ''}>58 mm (rollo chico)</option></select></label>
+          <label>Tamaño de letra<select name="ticket_font">
+            ${[['chico', 'Chica'], ['normal', 'Normal'], ['grande', 'Grande']].map(([k, l]) => `<option value="${k}" ${s.ticket_font === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+        </div>
+        <div class="grid cols-2">
+          <label>Ancho que imprime (mm) <small class="muted">(vacío = automático)</small>
+            <input name="ticket_print_width" type="number" min="30" max="80" step="1" value="${esc(s.ticket_print_width)}" placeholder="${s.ticket_width === '58' ? '48' : '72'}" /></label>
+          <label>Correr a la derecha (mm)<input name="ticket_offset" type="number" min="0" max="10" step="0.5" value="${esc(s.ticket_offset)}" /></label>
+        </div>
+        <label class="check"><input type="checkbox" name="ticket_bold" ${s.ticket_bold === '1' ? 'checked' : ''} /> Letra en negrita (si imprime muy clarito)</label>
+        <label>Mensaje al pie del ticket<input name="ticket_footer" value="${esc(s.ticket_footer)}" /></label>
+        <p class="muted">El nombre, la dirección y el teléfono del ticket salen de "Negocio y agenda".</p>
+        <div class="row end"><button type="button" class="secondary" id="test">Imprimir ticket de prueba</button><button>Guardar</button></div>
+      </form>
+      <div class="card"><h2>Vista previa</h2><iframe id="preview" class="ticket-preview" title="Vista previa del ticket"></iframe></div>
+    </div>
+
+    <div class="card guide">
+      <h2>Cómo dejar la comandera lista (una sola vez)</h2>
+      <ol>
+        <li><b>Instalá la comandera en la computadora</b> con el programa (driver) que trae la impresora o que se baja de la página del fabricante.
+          Al terminar tiene que aparecer en <i>Configuración → Impresoras</i> (Windows) o <i>Ajustes del Sistema → Impresoras</i> (Mac).
+          Imprimí una página de prueba desde ahí para confirmar que funciona.</li>
+        <li><b>Ponela como impresora predeterminada</b> (en esa misma pantalla, "Establecer como predeterminada").
+          En sus <i>Preferencias de impresión</i>, elegí el papel de <b>80 mm</b> (o 58 mm), tipo "rollo" o "80 x 297", y activá el <b>corte automático</b> si lo tiene.</li>
+        <li><b>Hacé la primera impresión</b> con el botón <i>Imprimir ticket de prueba</i>. En la ventana de Chrome:
+          <ul>
+            <li><b>Destino:</b> tu comandera.</li>
+            <li>Abrí <b>Más configuración</b> → <b>Márgenes: Ninguno</b>, <b>Escala: Predeterminada</b> y <b>destildá "Encabezados y pies de página"</b>.</li>
+          </ul>
+          Chrome recuerda estas opciones para las próximas veces.</li>
+        <li><b>Recomendado: imprimir sin que aparezca la ventana.</b> Así, cada ticket sale directo por la comandera al cobrar.
+          <ul>
+            <li><b>Windows:</b> cerrá Chrome. En el escritorio: clic derecho → <i>Nuevo → Acceso directo</i>, y pegá:
+              <div class="copy-row"><code id="win-cmd">"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --kiosk-printing ${esc(panelUrl)}</code><button type="button" class="secondary small" data-copy="win-cmd">Copiar</button></div>
+              Ponele de nombre "Caja" y abrí el sistema siempre desde ese acceso directo.</li>
+            <li><b>Mac:</b> cerrá Chrome (Cmd + Q) y abrí la aplicación Terminal; pegá esto y apretá Enter:
+              <div class="copy-row"><code id="mac-cmd">open -a "Google Chrome" --args --kiosk-printing ${esc(panelUrl)}</code><button type="button" class="secondary small" data-copy="mac-cmd">Copiar</button></div></li>
+          </ul>
+          Con este modo, los tickets salen por la <b>impresora predeterminada</b> sin preguntar. En Caja tildá <b>"Imprimir ticket al cobrar"</b>.</li>
+      </ol>
+      <h3>Si algo sale mal</h3>
+      <table>
+        <tr><td><b>Se corta a la derecha</b></td><td>Bajá "Ancho que imprime" (ej. de 72 a 68).</td></tr>
+        <tr><td><b>Se corta a la izquierda</b></td><td>Subí "Correr a la derecha" (ej. 2 mm).</td></tr>
+        <tr><td><b>La letra es muy chica o muy grande</b></td><td>Cambiá "Tamaño de letra" y revisá que en Chrome la escala esté en "Predeterminada".</td></tr>
+        <tr><td><b>Imprime muy clarito</b></td><td>Activá "Letra en negrita". Si sigue igual, revisá que el papel sea térmico y esté del lado correcto.</td></tr>
+        <tr><td><b>Sale una hoja larga en blanco</b></td><td>En las preferencias de la impresora elegí el papel tipo rollo / 80 x 297 y el corte automático.</td></tr>
+        <tr><td><b>Imprime la fecha o el link de la página</b></td><td>En Chrome → Más configuración, destildá "Encabezados y pies de página".</td></tr>
+        <tr><td><b>Sale por otra impresora</b></td><td>Poné la comandera como predeterminada, o elegila en "Destino" la primera vez.</td></tr>
+      </table>
+    </div>`;
+    const f = $('#f');
+    const current = () => {
+      const v = formData(f);
+      v.ticket_bold = f.ticket_bold.checked ? '1' : '0';
+      return { ...s, ...v };
+    };
+    const preview = () => {
+      $('#preview').srcdoc = ticketHtml(SAMPLE_SALE, current());
+    };
+    f.oninput = preview;
+    f.onchange = preview;
+    preview();
+    $('#test').onclick = () => printHtml(ticketHtml(SAMPLE_SALE, current()));
+    $$('[data-copy]').forEach(
+      (b) => (b.onclick = () => navigator.clipboard.writeText($(`#${b.dataset.copy}`).textContent).then(() => toast('Copiado')))
+    );
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      if (await saveSettings(f, 'Comandera guardada')) CONFIG_TABS.comandera();
     };
   },
 
